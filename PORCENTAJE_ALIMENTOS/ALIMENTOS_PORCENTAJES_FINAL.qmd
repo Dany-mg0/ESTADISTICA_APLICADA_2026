@@ -1,0 +1,1227 @@
+---
+title: "ALIMENTOS_PORCENTAJES"
+format:
+  html:
+    toc: true
+    embed-resources: true
+editor: visual
+---
+
+```{r}
+#| code-fold: true
+#| message: false
+#| warning: false
+
+library(tidyverse)
+library(RColorBrewer)
+library(sf)          # Para datos espaciales
+library(viridis)     # Para paletas de colores
+library(DT)
+library(plotly)
+library(knitr)
+library(kableExtra)
+library(corrplot)
+library(broom)
+library(scales)
+library(multcomp)
+
+library(factoextra)
+library(FactoMineR)
+```
+
+```{r}
+#| label: setup
+#| message: false
+#| warning: false
+
+library(ggplot2)
+library(dplyr)
+library(knitr)
+```
+
+**INTEGRANTES:**
+
+Méndez García Daniela Paola
+
+Muñoz Hernández Diego Ángel
+
+Vidaurri Herrera Ixtlahuac Fabián
+
+# Introducción
+
+Este documento analiza cómo se reparte el gasto en alimentos de los hogares mexicanos entre 15 categorías (cereales, carnes, verduras, alimentos fuera del hogar, etc.) en las 32 entidades federativas, con datos de la ENIGH 2024. Cada fila es un estado y cada columna es el porcentaje de su gasto en alimentos que va a cada categoría (suman 100).
+
+Primero se hace un análisis exploratorio y descriptivo. Después se ajustan distribuciones por el método de momentos, se construyen intervalos de confianza, se hacen pruebas de hipótesis, un ANOVA y un análisis de correlación con la normal bivariada. Luego se aplica un análisis de componentes principales (PCA), se visualizan los resultados en mapas y se agrupan los estados con un análisis de conglomerados jerárquico.
+
+```{r}
+#| label: cargar-datos
+
+# Leer el archivo (CVE_ENT como texto para conservar los ceros: "01", "02", ...)
+alimentos <- read.csv("alimentos_porcentaje.csv", fileEncoding = "UTF-8",
+                      colClasses = c(CVE_ENT = "character"))
+
+# ZONA como factor, en orden geográfico
+alimentos$ZONA <- factor(alimentos$ZONA, levels = c("NORTE", "CENTRO", "SUR"))
+```
+
+```{r}
+#| label: explorar-datos
+
+dim(alimentos)                  # filas y columnas
+str(alimentos)                  # tipo de cada variable
+head(alimentos[, 1:8])          # primeras filas
+colSums(is.na(alimentos))       # valores faltantes por columna
+table(alimentos$ZONA)           # estados por zona
+
+glimpse(alimentos)
+
+# Verificar que los 15 porcentajes suman 100 en cada estado
+range(rowSums(alimentos[, 5:19]))
+```
+
+```{r}
+#| label: tema-eda
+
+tema_eda <- theme_bw() +
+  theme(
+    plot.title = element_text(size = 15, face = "bold"),
+    plot.subtitle = element_text(size = 13),
+    axis.text.x = element_text(size = 12),
+    axis.text.y = element_text(size = 12),
+    axis.title.x = element_text(face = "bold", size = 13),
+    axis.title.y = element_text(face = "bold", size = 13)
+  )
+```
+
+# Estadísticas descriptivas
+
+Se calcula el resumen numérico de las 15 categorías de gasto, incluyendo las medidas de dispersión.
+
+```{r}
+#| label: tabla-descriptiva
+
+vars <- alimentos[, 5:19]
+
+tabla_desc <- data.frame(
+  variable = names(vars),
+  media = sapply(vars, mean),
+  mediana = sapply(vars, median),
+  varianza = sapply(vars, var),
+  desv_est = sapply(vars, sd),
+  rango = sapply(vars, function(x) max(x) - min(x)),
+  IQR = sapply(vars, IQR),
+  desv_media = sapply(vars, function(x) mean(abs(x - mean(x)))),
+  cv = sapply(vars, function(x) sd(x) / mean(x) * 100)
+)
+rownames(tabla_desc) <- NULL
+
+kable(tabla_desc, digits = 2,
+      caption = "Medidas descriptivas del porcentaje del gasto en alimentos por categoría (32 entidades)",
+      col.names = c("Variable", "Media", "Mediana", "Varianza", "Desv. est.", "Rango", "IQR", "Desv. media", "CV (%)"))
+```
+
+# Carnes (% del gasto en alimentos)
+
+## Histograma
+
+```{r}
+#| label: carnes-histograma
+#| fig-width: 7
+#| fig-align: center
+
+ggplot(alimentos) +
+  geom_histogram(aes(carnes), color = "black", fill = "olivedrab",
+                 boundary = min(alimentos$carnes), binwidth = 2) +
+  labs(
+    title = "Distribución del gasto en carnes",
+    x = "Carnes (% del gasto en alimentos)", y = "Frecuencia"
+  ) +
+  tema_eda
+```
+
+## Gráfica de densidad
+
+```{r}
+#| label: carnes-densidad
+#| fig-width: 7
+#| fig-align: center
+
+ggplot(alimentos) +
+  geom_density(aes(carnes), color = "black", fill = "firebrick", alpha = 0.6) +
+  labs(
+    title = "Distribución del gasto en carnes",
+    x = "Carnes (% del gasto en alimentos)", y = "Densidad"
+  ) +
+  tema_eda
+```
+
+## Boxplot por zona
+
+```{r}
+#| label: carnes-boxplot
+#| fig-width: 7
+#| fig-align: center
+
+ggplot(alimentos, aes(x = ZONA, y = carnes, fill = ZONA)) +
+  geom_boxplot(outlier.color = "#E74C3C", outlier.size = 2.5, alpha = 0.8, show.legend = FALSE) +
+  geom_jitter(alpha = 0.4, color = "#34495E", size = 1.5, width = 0.1) +
+  labs(
+    title = "Gasto en carnes por zona",
+    subtitle = "32 entidades federativas, ENIGH 2024",
+    x = "Zona", y = "Carnes (% del gasto en alimentos)"
+  ) +
+  tema_eda
+```
+
+# Ajuste de distribuciones por el método de momentos
+
+## Normal: gasto en alimentos fuera del hogar (`ali_fuera`)
+
+Para $X\sim N(\mu,\sigma^2)$ se igualan los dos primeros momentos muestrales con los teóricos:
+
+\begin{equation}
+\hat\mu = \overline{X}, \qquad \hat\sigma^2 = \frac{1}{n}\sum_{i=1}^n X_i^2 - \overline{X}^2
+\end{equation}
+
+Nótese que $\hat\sigma^2$ divide entre $n$, a diferencia de `var()`, que divide entre $n-1$.
+
+```{r}
+#| label: momentos-normal
+#| code-fold: true
+
+mu_hat <- mean(alimentos$ali_fuera)
+sigma2_hat <- mean(alimentos$ali_fuera^2) - mu_hat^2
+c(mu_hat = mu_hat, sigma2_hat = sigma2_hat)
+
+ggplot(alimentos)+
+  geom_histogram(aes(ali_fuera, y = after_stat(density)), binwidth = 2, boundary = min(alimentos$ali_fuera), color = "black", fill = "coral3", alpha = 0.7)+
+  stat_function(fun = dnorm, args = list(mean = mu_hat, sd = sqrt(sigma2_hat)), color = "blue", linewidth = 1)+
+  annotate("text", x = 23, y = 0.10, label = paste0("μ = ", round(mu_hat, 3), "\nσ² = ", round(sigma2_hat, 3)), color = "blue", size = 5)+
+  labs(title = "Histograma de datos y función de densidad estimada",
+       subtitle = "Alimentos fuera del hogar (% del gasto en alimentos)",
+       x = "Valores",
+       y = "Densidad")+
+  theme_minimal()
+```
+
+Para ver si la normal es razonable, se compara con un Q-Q plot y con probabilidades observadas.
+
+```{r}
+#| label: normal-qq-prob
+#| code-fold: true
+#| fig-width: 7
+#| fig-align: center
+
+ggplot(alimentos, aes(sample = ali_fuera)) +
+  stat_qq(color = "#4A90E2", size = 2, alpha = 0.7) +
+  stat_qq_line(color = "#E74C3C", linewidth = 1, linetype = "dashed") +
+  labs(title = "Gráfico Q-Q para normalidad",
+       x = "Cuantiles teóricos (Normal)",
+       y = "Cuantiles muestrales (ali_fuera)") +
+  theme_bw()
+
+shapiro.test(alimentos$ali_fuera)
+
+# Probabilidades: datos observados vs modelo normal estimado
+prob_normal <- data.frame(
+  evento = c("P(X > 15)", "P(X > 20)"),
+  observada = c(mean(alimentos$ali_fuera > 15), mean(alimentos$ali_fuera > 20)),
+  modelo = c(1 - pnorm(15, mu_hat, sqrt(sigma2_hat)), 1 - pnorm(20, mu_hat, sqrt(sigma2_hat)))
+)
+
+kable(prob_normal, digits = 4,
+      caption = "Probabilidades observadas vs modelo Normal",
+      col.names = c("Evento", "Observada", "Modelo"))
+```
+
+## Gamma: gasto en carnes (`carnes`)
+
+Para $X\sim gamma(\gamma,\lambda)$, con $E(X)=\gamma/\lambda$ y $Var(X)=\gamma/\lambda^2$, y con $S_n^2 = \frac{1}{n}\sum X_i^2-\overline{X}^2$:
+
+\begin{equation}
+\hat\lambda = \frac{\overline{X}}{S_n^2}, \qquad \hat\gamma = \frac{\overline{X}^2}{S_n^2}
+\end{equation}
+
+```{r}
+#| label: momentos-gamma
+#| code-fold: true
+
+m1 <- mean(alimentos$carnes)
+m2 <- mean(alimentos$carnes^2)
+var_n <- m2 - m1^2
+
+lambda_hat <- m1/var_n
+gamma_hat <- m1^2/var_n
+c(gamma_hat = gamma_hat, lambda_hat = lambda_hat)
+
+ggplot(alimentos)+
+  geom_histogram(aes(carnes, y = after_stat(density)), binwidth = 2, boundary = min(alimentos$carnes), color = "black", fill = "coral3", alpha = 0.7)+
+  stat_function(fun = dgamma, args = list(shape = gamma_hat, rate = lambda_hat), color = "blue", linewidth = 1)+
+  annotate("text", x = 26, y = 0.10, label = paste0("γ = ", round(gamma_hat, 3), "\nλ = ", round(lambda_hat, 3)), color = "blue", size = 5)+
+  labs(title = "Histograma de datos y función de densidad estimada",
+       subtitle = "Carnes (% del gasto en alimentos)",
+       x = "Valores",
+       y = "Densidad")+
+  theme_minimal()
+```
+
+```{r}
+#| label: gamma-prob
+#| code-fold: true
+
+# Probabilidades: datos observados vs gamma estimada vs normal con la misma media y varianza
+prob_gamma <- data.frame(
+  evento = c("P(X > 20)", "P(X > 25)"),
+  observada = c(mean(alimentos$carnes > 20), mean(alimentos$carnes > 25)),
+  gamma = c(1 - pgamma(20, shape = gamma_hat, rate = lambda_hat), 1 - pgamma(25, shape = gamma_hat, rate = lambda_hat)),
+  normal = c(1 - pnorm(20, m1, sqrt(var_n)), 1 - pnorm(25, m1, sqrt(var_n)))
+)
+
+kable(prob_gamma, digits = 4,
+      caption = "Probabilidades observadas vs modelo Gamma y Normal (carnes)",
+      col.names = c("Evento", "Observada", "Gamma", "Normal"))
+```
+
+# Intervalos de confianza
+
+Se construyen intervalos al $95\%$ ($\alpha=0.05$) con los datos de las 32 entidades.
+
+## Intervalo para la media (varianza desconocida)
+
+Como $\sigma^2$ es desconocida se usa la distribución $t$ con $n-1$ grados de libertad:
+
+\begin{equation}
+\overline{X} \pm t_{1-\alpha/2,\,n-1}\,\frac{S}{\sqrt{n}}
+\end{equation}
+
+```{r}
+#| label: ic-media
+#| code-fold: true
+
+alfa <- 0.05
+
+n <- nrow(alimentos)
+media <- mean(alimentos$ali_fuera)
+desv <- sd(alimentos$ali_fuera)
+t_crit <- qt(1 - alfa/2, df = n - 1)
+error <- t_crit * desv / sqrt(n)
+
+ic_media <- c(inferior = media - error, media = media, superior = media + error)
+ic_media
+
+# Verificación con la función de R
+t.test(alimentos$ali_fuera, conf.level = 0.95)$conf.int
+```
+
+## Intervalo para la varianza
+
+Para una población normal, $\frac{(n-1)S^2}{\sigma^2}\sim\chi^2_{n-1}$, por lo que:
+
+\begin{equation}
+\left(\frac{(n-1)S^2}{\chi^2_{1-\alpha/2,\,n-1}},\ \frac{(n-1)S^2}{\chi^2_{\alpha/2,\,n-1}}\right)
+\end{equation}
+
+```{r}
+#| label: ic-varianza
+#| code-fold: true
+
+s2 <- var(alimentos$ali_fuera)
+li_var <- (n - 1) * s2 / qchisq(1 - alfa/2, df = n - 1)
+ls_var <- (n - 1) * s2 / qchisq(alfa/2, df = n - 1)
+
+ic_varianza <- c(inferior = li_var, varianza = s2, superior = ls_var)
+ic_varianza
+
+# Intervalo para la desviación estándar
+sqrt(ic_varianza)
+```
+
+## Intervalo para la media por zona
+
+```{r}
+#| label: ic-por-zona
+#| code-fold: true
+#| fig-align: center
+#| fig-width: 8
+#| fig-height: 5
+
+# Intervalo de la media de carnes en cada zona
+ic_zona <- do.call(rbind, lapply(levels(alimentos$ZONA), function(z) {
+  x <- alimentos$carnes[alimentos$ZONA == z]
+  n_z <- length(x)
+  e <- qt(1 - alfa/2, df = n_z - 1) * sd(x) / sqrt(n_z)
+  data.frame(ZONA = z, n = n_z, media = mean(x), li = mean(x) - e, ls = mean(x) + e)
+}))
+ic_zona$ZONA <- factor(ic_zona$ZONA, levels = c("NORTE", "CENTRO", "SUR"))
+
+kable(ic_zona, digits = 3,
+      caption = "Intervalos de confianza al 95% para la media de carnes por zona",
+      col.names = c("Zona", "n", "Media", "Límite inferior", "Límite superior"))
+
+ggplot(ic_zona, aes(x = ZONA, y = media, color = ZONA)) +
+  geom_errorbar(aes(ymin = li, ymax = ls), width = 0.4, show.legend = FALSE) +
+  geom_point(size = 3, show.legend = FALSE) +
+  geom_hline(yintercept = mean(alimentos$carnes), linetype = "dashed", color = "black") +
+  labs(
+    title = "Intervalos de confianza para la media de carnes por zona",
+    x = "Zona",
+    y = "Media muestral con IC del 95%"
+  ) +
+  theme_minimal()
+```
+
+## Intervalo para la diferencia de dos medias
+
+Se compara el gasto en carnes del SUR contra el NORTE. Como las varianzas son muy distintas (se verifica en la sección de pruebas de hipótesis), se usa el intervalo de Welch (`var.equal = FALSE`).
+
+```{r}
+#| label: ic-dos-medias
+#| code-fold: true
+
+sur <- alimentos$carnes[alimentos$ZONA == "SUR"]
+norte <- alimentos$carnes[alimentos$ZONA == "NORTE"]
+
+t.test(sur, norte, var.equal = FALSE, conf.level = 0.95)$conf.int
+```
+
+Si el intervalo no contiene al 0, hay evidencia de que las medias de las dos zonas son distintas.
+
+# Pruebas de hipótesis
+
+Se usa un nivel de significancia $\alpha=0.05$. Regla de decisión: si el p-valor es menor que $\alpha$, se rechaza $H_0$.
+
+## Contraste para la media de una población
+
+Se contrasta si el gasto promedio fuera del hogar (`ali_fuera`) es mayor a 15 % del gasto en alimentos:
+
+\begin{equation}
+H_0:\ \mu = 15 \qquad \text{contra} \qquad H_1:\ \mu \neq 15 \ (\text{o } \mu<15,\ \mu>15)
+\end{equation}
+
+Estadístico: $T=\dfrac{\overline{X}-\mu_0}{S/\sqrt{n}}\sim t_{n-1}$ bajo $H_0$.
+
+Hipótesis alternativa bilateral:
+
+```{r}
+#| label: ht-media-bilateral
+#| code-fold: true
+
+t.test(alimentos$ali_fuera,
+       mu = 15,
+       alternative = "two.sided")
+```
+
+Hipótesis alternativa $\mu<15$:
+
+```{r}
+#| label: ht-media-menor
+#| code-fold: true
+
+t.test(alimentos$ali_fuera,
+       mu = 15,
+       alternative = "less")
+```
+
+Hipótesis alternativa $\mu>15$:
+
+```{r}
+#| label: ht-media-mayor
+#| code-fold: true
+
+t.test(alimentos$ali_fuera,
+       mu = 15,
+       alternative = "greater")
+```
+
+## Contraste para la diferencia de dos medias
+
+Se contrasta si el gasto en carnes es mayor en el SUR que en el NORTE:
+
+\begin{equation}
+H_0:\ \mu_{SUR} = \mu_{NORTE} \qquad \text{contra} \qquad H_1:\ \mu_{SUR} > \mu_{NORTE}
+\end{equation}
+
+Como las varianzas son muy distintas (se verifica en la siguiente sección), se usa la prueba de Welch (`var.equal = FALSE`).
+
+```{r}
+#| label: ht-dos-medias
+#| code-fold: true
+
+sur <- alimentos$carnes[alimentos$ZONA == "SUR"]
+norte <- alimentos$carnes[alimentos$ZONA == "NORTE"]
+
+t.test(sur, norte,
+       alternative = "greater",
+       var.equal = FALSE)
+```
+
+## Contraste para la igualdad de varianzas
+
+\begin{equation}
+H_0:\ \sigma^2_{SUR} = \sigma^2_{NORTE} \qquad \text{contra} \qquad H_1:\ \sigma^2_{SUR} \neq \sigma^2_{NORTE}
+\end{equation}
+
+Estadístico: $F=S^2_{SUR}/S^2_{NORTE}\sim F_{n_1-1,\,n_2-1}$ bajo $H_0$.
+
+```{r}
+#| label: ht-varianzas
+#| code-fold: true
+
+var.test(sur, norte,
+         alternative = "two.sided")
+```
+
+## Efecto de un valor atípico
+
+En el boxplot de carnes por zona se vio que Tabasco es un valor atípico en el SUR. Se repite el contraste de medias sin ese estado para ver si la conclusión cambia.
+
+```{r}
+#| label: ht-sin-tabasco
+#| code-fold: true
+
+sur_sin_tab <- alimentos$carnes[alimentos$ZONA == "SUR" & alimentos$ABR_ENT != "TAB"]
+
+t.test(sur_sin_tab, norte,
+       alternative = "greater",
+       var.equal = FALSE)
+```
+
+# ANOVA de un criterio: carnes por zona
+
+```{r}
+#| label: librerias-anova
+#| message: false
+#| warning: false
+
+library(multcomp)   # Comparaciones múltiples (glht, cld)
+```
+
+## ANOVA paso a paso
+
+```{r}
+#| label: anova-paso-a-paso
+#| code-fold: true
+
+# Medias y tamaños por zona
+estadisticas_zona <- alimentos |>
+  group_by(ZONA) |>
+  summarise(observaciones = n(), carnes_zona = mean(carnes), .groups = "drop")
+
+media_global <- mean(alimentos$carnes)
+
+# Variación entre los grupos (SSB)
+SSB <- sum(estadisticas_zona$observaciones * (estadisticas_zona$carnes_zona - media_global)^2)
+
+# Variación dentro de los grupos (SSW)
+SSW_df <- alimentos |>
+  dplyr::select(ZONA, carnes) |>
+  left_join(estadisticas_zona |> dplyr::select(ZONA, carnes_zona), by = "ZONA") |>
+  mutate(Dif_Square = (carnes - carnes_zona)^2)
+SSW <- sum(SSW_df$Dif_Square)
+
+# Estadística F
+k <- 3
+n <- nrow(alimentos)
+F_estadistica <- (SSB/(k-1))/(SSW/(n-k))
+p_valor <- 1 - pf(F_estadistica, df1 = k-1, df2 = n-k)
+
+cat("SSB =", round(SSB, 3), "\n")
+cat("SSW =", round(SSW, 3), "\n")
+cat("Valor de la estadística F =", round(F_estadistica, 3), "\n")
+cat("p-valor =", round(p_valor, 5), "\n")
+```
+
+```{r}
+#| label: anova-curva-f
+#| code-fold: true
+#| fig-align: center
+
+ggplot() +
+  stat_function(fun = df, args = list(df1 = k-1, df2 = n-k), geom = "line", xlim = c(0, 10), color = "blue") +
+  geom_vline(xintercept = F_estadistica, color = "red", linetype = "dashed") +
+  labs(title = "Distribución F(2, 29) y estadística observada",
+       subtitle = "Línea roja: F observada",
+       x = "F", y = "Densidad") +
+  theme_minimal()
+```
+
+## ANOVA con `aov()`
+
+```{r}
+#| label: anova-aov
+#| code-fold: true
+
+carnes_aov <- aov(carnes ~ ZONA, data = alimentos)
+summary(carnes_aov)
+```
+
+## Comparaciones múltiples de Tukey
+
+Si el ANOVA rechaza $H_0$, la prueba de Tukey dice **cuáles** zonas difieren, controlando el error por hacer tres comparaciones a la vez.
+
+```{r}
+#| label: anova-tukey
+#| code-fold: true
+
+carnes_tukey <- glht(carnes_aov, linfct = mcp(ZONA = "Tukey"))
+summary(carnes_tukey)
+
+# Intervalos de confianza simultáneos
+confint(carnes_tukey)
+
+# Letras de grupos: zonas con la misma letra no difieren
+carnes_letras <- cld(carnes_tukey)
+carnes_letras
+```
+
+```{r}
+#| label: anova-boxplot-letras
+#| code-fold: true
+#| fig-align: center
+#| fig-width: 8
+#| fig-height: 5
+
+# Letras de Tukey por zona
+carnes_labels <- data.frame(ZONA = names(carnes_letras$mcletters$Letters),
+                            tukey_label = carnes_letras$mcletters$Letters)
+carnes_labels$ZONA <- factor(carnes_labels$ZONA, levels = c("NORTE", "CENTRO", "SUR"))
+
+# Posición de la letra: máximo de cada zona
+carnes_max <- alimentos |> group_by(ZONA) |> summarise(maximo = max(carnes), .groups = "drop")
+carnes_labels <- left_join(carnes_labels, carnes_max, by = "ZONA")
+
+ggplot(alimentos, aes(x = ZONA, y = carnes)) +
+  geom_boxplot(aes(fill = ZONA), outlier.color = "red", outlier.size = 1.5, show.legend = FALSE) +
+  geom_hline(yintercept = media_global, linetype = "dashed", color = "firebrick", linewidth = 1.1) +
+  geom_point(data = estadisticas_zona, aes(ZONA, carnes_zona), size = 3.5, color = "gold") +
+  geom_label(data = carnes_labels, aes(x = ZONA, y = maximo, label = tukey_label),
+             color = "black", size = 5, vjust = -0.3) +
+  labs(title = "Gasto en carnes por zona",
+       subtitle = "Puntos dorados: media de la zona. Línea roja: media global. Letras: Tukey",
+       x = "Zona", y = "Carnes (% del gasto en alimentos)") +
+  theme_minimal() +
+  theme(plot.title = element_text(size = 16, face = "bold"),
+        axis.title = element_text(size = 12))
+```
+
+## Verificación de supuestos
+
+El ANOVA supone residuos normales y varianzas iguales entre grupos.
+
+```{r}
+#| label: anova-supuestos
+#| code-fold: true
+#| fig-align: center
+#| fig-width: 7
+
+# Normalidad de los residuos
+shapiro.test(residuals(carnes_aov))
+
+ggplot(data.frame(res = residuals(carnes_aov)), aes(sample = res)) +
+  stat_qq(color = "#4A90E2", size = 2, alpha = 0.7) +
+  stat_qq_line(color = "#E74C3C", linewidth = 1, linetype = "dashed") +
+  labs(title = "Q-Q plot de los residuos del ANOVA",
+       x = "Cuantiles teóricos", y = "Cuantiles de los residuos") +
+  theme_bw()
+
+# Homogeneidad de varianzas (Bartlett) y alternativa sin normalidad (Kruskal-Wallis)
+bartlett.test(carnes ~ ZONA, data = alimentos)
+kruskal.test(carnes ~ ZONA, data = alimentos)
+```
+
+# Correlación y normal bivariada
+
+```{r}
+#| label: librerias-bivariada
+#| message: false
+#| warning: false
+
+library(MASS)       # mvrnorm (OJO: enmascara dplyr::select; usa dplyr::select)
+library(mvtnorm)    # dmvnorm
+library(ellipse)    # Elipses de confianza
+library(gridExtra)  # Varias gráficas juntas
+```
+
+## Matriz de correlación
+
+```{r}
+#| label: matriz-correlacion
+#| code-fold: true
+#| fig-width: 10
+#| fig-height: 8
+
+R <- cor(alimentos[, 5:19])
+
+# Formato largo para graficar
+R_larga <- as.data.frame(as.table(R))
+names(R_larga) <- c("Variable1", "Variable2", "Correlacion")
+
+ggplot(R_larga, aes(x = Variable1, y = Variable2, fill = Correlacion)) +
+  geom_tile(color = "white", linewidth = 0.5) +
+  geom_text(aes(label = round(Correlacion, 2)), color = "black", size = 2.5) +
+  labs(title = "Matriz de correlación del gasto en alimentos",
+       x = "", y = "", fill = "Correlación") +
+  theme_minimal() +
+  theme(plot.title = element_text(size = 14, face = "bold"),
+        axis.text.x = element_text(angle = 45, hjust = 1)) +
+  scale_fill_gradient2(low = "blue", mid = "white", high = "red",
+                       midpoint = 0, limits = c(-1, 1))
+
+# Correlaciones más fuertes (sin repetir pares ni la diagonal)
+R_pares <- R_larga[as.numeric(R_larga$Variable1) < as.numeric(R_larga$Variable2), ]
+head(R_pares[order(R_pares$Correlacion), ], 5)                          # más negativas
+head(R_pares[order(R_pares$Correlacion, decreasing = TRUE), ], 5)       # más positivas
+```
+
+## Contraste de correlación
+
+Se contrasta $H_0:\rho=0$ contra $H_1:\rho\neq 0$ con el estadístico $T=r\sqrt{\frac{n-2}{1-r^2}}\sim t_{n-2}$.
+
+```{r}
+#| label: cor-test
+#| code-fold: true
+
+cor.test(alimentos$verduras, alimentos$otros_alim)
+
+# Contraste: un par con correlación débil
+cor.test(alimentos$carnes, alimentos$ali_fuera)
+```
+
+## Estimación de los parámetros de la normal bivariada
+
+Con $(X,Y)=($`verduras`, `otros_alim`$)$ se estiman los parámetros con los estadísticos muestrales y se usa la función `crear_parametros()` de la clase de normal bivariada.
+
+```{r}
+#| label: params-bivariada
+#| code-fold: true
+
+# Función para crear parámetros de la distribución normal bivariada
+crear_parametros <- function(mu1, mu2, sigma1, sigma2, rho) {
+  mu <- c(mu1, mu2)
+  Sigma <- matrix(c(sigma1^2, rho*sigma1*sigma2,
+                    rho*sigma1*sigma2, sigma2^2),
+                  nrow = 2, ncol = 2)
+  return(list(mu = mu, Sigma = Sigma,
+              mu1 = mu1, mu2 = mu2,
+              sigma1 = sigma1, sigma2 = sigma2,
+              rho = rho))
+}
+
+x <- alimentos$verduras
+y <- alimentos$otros_alim
+
+params_est <- crear_parametros(mean(x), mean(y), sd(x), sd(y), cor(x, y))
+
+cat("μ =", sprintf("(%.3f, %.3f)", params_est$mu1, params_est$mu2), "\n")
+cat("σ1 =", round(params_est$sigma1, 3), "| σ2 =", round(params_est$sigma2, 3), "\n")
+cat("ρ =", round(params_est$rho, 3), "\n")
+cat("Σ =\n")
+print(round(params_est$Sigma, 3))
+```
+
+## Dispersión con elipses de confianza
+
+```{r}
+#| label: elipses-bivariada
+#| code-fold: true
+#| fig-width: 8
+#| fig-height: 6
+
+ellipse_95 <- ellipse(params_est$Sigma, centre = params_est$mu, level = 0.95)
+ellipse_50 <- ellipse(params_est$Sigma, centre = params_est$mu, level = 0.50)
+
+df_ellipses <- rbind(
+  data.frame(x = ellipse_95[, 1], y = ellipse_95[, 2], level = "95%"),
+  data.frame(x = ellipse_50[, 1], y = ellipse_50[, 2], level = "50%")
+)
+
+ggplot() +
+  geom_point(data = data.frame(x, y, ABR_ENT = alimentos$ABR_ENT, ZONA = alimentos$ZONA),
+             aes(x = x, y = y, color = ZONA), size = 2.5, alpha = 0.8) +
+  geom_text(data = data.frame(x, y, ABR_ENT = alimentos$ABR_ENT),
+            aes(x = x, y = y, label = ABR_ENT), size = 2.5, vjust = -1) +
+  geom_path(data = df_ellipses, aes(x = x, y = y, linetype = level),
+            color = "red", linewidth = 1.2) +
+  annotate(geom = "point", x = params_est$mu[1], y = params_est$mu[2],
+           color = "red", size = 5, shape = 16, alpha = 0.5) +
+  labs(
+    title = "Verduras vs otros alimentos: normal bivariada ajustada",
+    subtitle = paste0("ρ estimada = ", round(params_est$rho, 3), " | Punto rojo: media"),
+    x = "Verduras (% del gasto)", y = "Otros alimentos (% del gasto)",
+    linetype = "Nivel de confianza", color = "Zona"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+
+# ¿Qué proporción de estados cae dentro de cada elipse?
+S_inv <- solve(params_est$Sigma)
+dist_mahal <- mahalanobis(cbind(x, y), center = params_est$mu, cov = params_est$Sigma)
+c(dentro_95 = mean(dist_mahal <= qchisq(0.95, 2)),
+  dentro_50 = mean(dist_mahal <= qchisq(0.50, 2)))
+alimentos$ABR_ENT[dist_mahal > qchisq(0.95, 2)]
+```
+
+## Distribuciones marginales
+
+```{r}
+#| label: marginales-bivariada
+#| code-fold: true
+#| fig-width: 12
+#| fig-height: 5
+
+p_marginal_x <- ggplot(data.frame(x = x)) +
+  geom_histogram(aes(x = x, y = after_stat(density)), bins = 10,
+                 alpha = 0.7, fill = "lightblue", color = "white") +
+  stat_function(fun = dnorm, args = list(mean = params_est$mu1, sd = params_est$sigma1),
+                color = "red", linewidth = 1.5) +
+  labs(title = "Distribución marginal de X (verduras)",
+       subtitle = paste0("N(", round(params_est$mu1, 2), ", ", round(params_est$sigma1^2, 2), ")"),
+       x = "Verduras", y = "Densidad") +
+  theme_minimal()
+
+p_marginal_y <- ggplot(data.frame(y = y)) +
+  geom_histogram(aes(x = y, y = after_stat(density)), bins = 10,
+                 alpha = 0.7, fill = "lightgreen", color = "white") +
+  stat_function(fun = dnorm, args = list(mean = params_est$mu2, sd = params_est$sigma2),
+                color = "red", linewidth = 1.5) +
+  labs(title = "Distribución marginal de Y (otros alimentos)",
+       subtitle = paste0("N(", round(params_est$mu2, 2), ", ", round(params_est$sigma2^2, 2), ")"),
+       x = "Otros alimentos", y = "Densidad") +
+  theme_minimal()
+
+grid.arrange(p_marginal_x, p_marginal_y, ncol = 2,
+             top = "Distribuciones marginales vs normal ajustada")
+```
+
+## Distribución condicional
+
+En la normal bivariada, $Y\mid X=x$ también es normal, con
+
+\begin{equation}
+E(Y\mid X=x)=\mu_2+\rho\frac{\sigma_2}{\sigma_1}(x-\mu_1), \qquad Var(Y\mid X=x)=\sigma_2^2(1-\rho^2)
+\end{equation}
+
+```{r}
+#| label: condicional-bivariada
+#| code-fold: true
+
+x0 <- 8   # un estado con 8% del gasto en verduras
+media_cond <- params_est$mu2 + params_est$rho * (params_est$sigma2 / params_est$sigma1) * (x0 - params_est$mu1)
+desv_cond  <- params_est$sigma2 * sqrt(1 - params_est$rho^2)
+
+cat("E(otros_alim | verduras =", x0, ") =", round(media_cond, 2), "\n")
+cat("Desv. est. condicional =", round(desv_cond, 2),
+    "(contra", round(params_est$sigma2, 2), "sin condicionar)\n")
+```
+
+```{r}
+#| label: librerias-pca
+#| message: false
+#| warning: false
+
+library(factoextra)   # Gráficas del PCA (fviz_*)
+library(kableExtra)   # Tablas con estilo
+library(plotly)       # Gráficas interactivas
+```
+
+**Nota:** las 15 categorías suman 100 en cada estado, así que una de ellas es redundante y el último eigenvalor del PCA es 0. Eso no invalida el análisis, pero hay que tenerlo presente al interpretar.
+
+Se seleccionan las variables numéricas para el análisis de componentes principales (PCA): las 15 categorías de gasto, expresadas como porcentaje del gasto en alimentos.
+
+```{r}
+#| code-fold: true
+
+alimentos_num <- alimentos |> dplyr::select(cereales:ali_fuera)
+
+# Cada fila lleva el nombre del estado (para etiquetar las gráficas)
+rownames(alimentos_num) <- alimentos$ABR_ENT
+```
+
+# PCA: gasto en alimentos
+
+:::: panel-tabset
+## Eigenvalores y varianzas
+
+```{r}
+#| code-fold: true
+
+PC_gasto <- prcomp(alimentos_num, scale.=TRUE, center=TRUE)
+
+eig_valor <- get_eigenvalue(PC_gasto)
+eig_tabla <- data.frame(PC=paste0("PC",1:dim(eig_valor)[1]), 
+                        Eigenvalor=round(eig_valor$eigenvalue,3), 
+                        Varianza=round(eig_valor$variance.percent,2), 
+                        Var_acu=round(eig_valor$cumulative.variance.percent,2))
+
+kable(eig_tabla, align = "c", col.names = c("Componente", "Eigenvalor", "% varianza", "% varianza acumulada")) %>% kable_styling(c("striped", "hover"), full_width = F)%>% scroll_box(width="100%", height="300px", fixed_thead = TRUE)
+```
+
+## Scree plot
+
+```{r}
+#| code-fold: true
+#| warning: false
+
+fviz_eig(PC_gasto, addlabels = TRUE)
+```
+
+## Coeficientes (Loadings)
+
+```{r}
+#| code-fold: true
+PC_coef <-data.frame(PC_gasto$rotation)
+kable(PC_coef, align = "c") %>% kable_styling(c("striped", "hover"), full_width = F)%>% scroll_box(width="100%", height="300px", fixed_thead = TRUE)
+```
+
+## Contribución variables
+
+```{r}
+#| code-fold: true
+#| warning: false
+
+fviz_pca_var(PC_gasto, col.var = "contrib", gradient.cols=c("#1627dc", "#ffb600", "#ff2e16"), repel=TRUE)
+```
+
+## Contribución PC1
+
+```{r}
+#| code-fold: true
+fviz_contrib(PC_gasto, "var", axes = 1)
+```
+
+## Contribución PC2
+
+```{r}
+#| code-fold: true
+fviz_contrib(PC_gasto, "var", axes = 2)
+```
+
+## Proyecciones
+
+::: panel-tabset
+### Biplot
+
+```{r}
+#| code-fold: true
+fviz_pca_biplot(PC_gasto,
+                geom.ind = c("point", "text"),
+                fill.ind = alimentos$ZONA,
+                pointshape = 21,
+                pointsize = 3,
+                alpha.ind = 0.7,
+                col.var = "black",
+                mean.point = FALSE,
+                legend.title = "Zona",
+                label = "all",
+                repel = TRUE
+  )
+```
+
+### Proyección
+
+```{r}
+#| code-fold: true
+proy_scores <- fviz_pca_ind(PC_gasto,
+             pointsize = 2,
+             habillage = alimentos$ZONA,
+             mean.point = FALSE,
+             #addEllipses = TRUE,
+             label = "ind",
+            repel = TRUE 
+  )
+
+ggplotly(proy_scores)
+```
+:::
+::::
+
+# Mapas
+
+Se unen los datos de las 32 entidades con el mapa del país (shapefile del INEGI) usando la clave `CVE_ENT`.
+
+```{r}
+#| label: cargar-mapa
+#| warning: false
+#| message: false
+
+nacional_estado <- st_read("data_geo/00ent.shp", options = "ENCODING=LATIN1", quiet = TRUE)
+
+alimentos_mapa <- alimentos |>
+  left_join(nacional_estado, by = "CVE_ENT") |>
+  st_as_sf()
+
+nrow(alimentos_mapa)   # debe dar 32
+```
+
+## Zonas geográficas
+
+```{r}
+#| label: mapa-zonas
+#| code-fold: true
+#| fig-width: 8
+#| fig-height: 6
+#| fig-align: "center"
+
+ggplot(alimentos_mapa) +
+  geom_sf(aes(fill = ZONA), color = "gray50", linewidth = 0.5) +
+  labs(
+    title = "Zonas Geográficas",
+    caption = "Fuente: INEGI",
+    fill = " "
+  ) +
+  scale_fill_viridis_d() +
+  theme_void() +
+  theme(
+    plot.title = element_text(size = 16, face = "bold"),
+    plot.subtitle = element_text(size = 12),
+    plot.caption = element_text(size = 10)
+  )
+```
+
+## Gasto en carnes por estado
+
+```{r}
+#| label: mapa-carnes
+#| code-fold: true
+#| fig-width: 8
+#| fig-height: 6
+#| fig-align: "center"
+
+ggplot(alimentos_mapa) +
+  geom_sf(aes(fill = carnes), color = "gray50", linewidth = 0.2) +
+  labs(
+    title = "Gasto en carnes",
+    subtitle = "% del gasto en alimentos, 2024",
+    caption = "Fuente: INEGI - ENIGH 2024",
+    fill = " "
+  ) +
+  scale_fill_viridis_c(labels = comma) +
+  theme_void() +
+  theme(
+    plot.title = element_text(size = 16, face = "bold"),
+    plot.subtitle = element_text(size = 12),
+    plot.caption = element_text(size = 10)
+  )
+```
+
+## Gasto en alimentos fuera del hogar por estado
+
+```{r}
+#| label: mapa-ali-fuera
+#| code-fold: true
+#| fig-width: 8
+#| fig-height: 6
+#| fig-align: "center"
+
+ggplot(alimentos_mapa) +
+  geom_sf(aes(fill = ali_fuera), color = "gray50", linewidth = 0.2) +
+  labs(
+    title = "Gasto en alimentos fuera del hogar",
+    subtitle = "% del gasto en alimentos, 2024",
+    caption = "Fuente: INEGI - ENIGH 2024",
+    fill = " "
+  ) +
+  scale_fill_viridis_c(labels = comma) +
+  theme_void() +
+  theme(
+    plot.title = element_text(size = 16, face = "bold"),
+    plot.subtitle = element_text(size = 12),
+    plot.caption = element_text(size = 10)
+  )
+```
+
+# Distancias
+
+Para comparar los estados según su perfil de gasto se usa la matriz de distancias entre las 15 categorías (`alimentos_num`, la misma tabla del PCA). Como todas las variables están en porcentaje, tienen la misma escala.
+
+A continuación se muestra una representación gráfica de la matriz de distancias utilizando la métrica euclidiana.
+
+```{r}
+#| code-fold: true
+#| warning: false
+#| fig-width: 10
+#| fig-height: 10
+#| fig-align: "center"
+
+
+dist.eucl <- dist(alimentos_num)
+dist.eucl_matrix <- as.matrix(dist.eucl)
+dist.eucl_plot <- fviz_dist(dist.eucl, lab_size = 6)+
+  theme(axis.text.x = element_text(size=15),
+        axis.text.y = element_text(size=15))
+ggplotly(dist.eucl_plot)
+```
+
+# Agrupamiento jerárquico
+
+Llevamos a cabo el agrupamiento jerárquico utilizando la matriz de distancias Euclidianas. Se muestran los dendrogramas utilizando diferentes métodos de enlace.
+
+## Distancia Euclidiana
+
+::: panel-tabset
+### Completo
+
+```{r}
+#| code-fold: true
+#| warning: false
+#| fig-width: 10
+#| fig-height: 10
+
+euc_comp_hc <- hclust(dist.eucl, method = "complete")
+fviz_dend(euc_comp_hc, k=4, cex=0.9, k_colors = "jco", rect=TRUE, rect_border= "jco", rect_fill = TRUE, labels_track_height=3)
+
+```
+
+En este caso, al considerar 4 grupos, *cortamos* el árbol, identificamos cuántas observaciones hay en cada cluster y por ejemplo, mostramos los elementos del grupo 3.
+
+```{r}
+#| code-fold: true
+
+grp_euc_complete <- cutree(euc_comp_hc, k=4)
+grp_complete_df <- as.data.frame(grp_euc_complete)
+grp_complete_df <- grp_complete_df |> 
+  rownames_to_column(var = "ABR_ENT")
+table(grp_euc_complete)
+rownames(alimentos_num)[grp_euc_complete == 3]
+```
+
+Utilizando la función `fviz_cluster()` podemos visualizar el resultado por medio de un scatterplot. Las observaciones son representadas en el plano usando componentes principales.
+
+```{r}
+#| code-fold: true
+
+fviz_cluster(list(data= alimentos_num, cluster= grp_euc_complete),
+             palette = "jco", ellipse.type = "convex", repel = TRUE, show.clust.cent = FALSE, ggtheme = theme_bw())
+```
+
+```{r}
+#| code-fold: true
+#| fig-width: 8
+#| fig-height: 6
+#| fig-align: "center"
+
+mapa_cluster <- left_join(alimentos_mapa, grp_complete_df , by = "ABR_ENT")
+mapa_cluster$grp_euc_complete <- as.factor(mapa_cluster$grp_euc_complete)
+
+mapa <- ggplot(mapa_cluster) +
+  geom_sf(aes(fill=grp_euc_complete), color = "gray50", linewidth = 0.5) +
+  labs(
+    title = "Clustering, linkage complete ",
+    fill = "Cluster"
+  ) +
+  scale_fill_brewer(palette = "Set3") +
+  theme_void() +
+  theme(
+    plot.title = element_text(size = 16, face = "bold"),
+    plot.subtitle = element_text(size = 12),
+    plot.caption = element_text(size = 10)
+  )
+  
+  
+print(mapa)
+```
+
+### Single
+
+```{r}
+#| code-fold: true
+#| warning: false
+#| fig-width: 10
+#| fig-height: 10
+
+euc_single_hc <- hclust(dist.eucl, method = "single")
+fviz_dend(euc_single_hc, k=4, cex=0.5, k_colors = "jco", rect=TRUE, rect_border= "jco", rect_fill = TRUE, labels_track_height=0.1)
+```
+
+Se proyecta en el subespacio generado por las dos primeras componentes principales:
+
+```{r}
+#| code-fold: true
+
+grp_euc_single <- cutree(euc_single_hc, k=4)
+grp_single_df <- as.data.frame(grp_euc_single)
+grp_single_df <- grp_single_df |> 
+  rownames_to_column(var = "ABR_ENT")
+fviz_cluster(list(data= alimentos_num, cluster= grp_euc_single),
+             palette = "jco", ellipse.type = "convex", repel = TRUE, show.clust.cent = FALSE, ggtheme = theme_bw())
+```
+
+```{r}
+#| code-fold: true
+#| fig-width: 8
+#| fig-height: 6
+#| fig-align: "center"
+
+mapa_cluster <- left_join(alimentos_mapa, grp_single_df , by = "ABR_ENT")
+mapa_cluster$grp_euc_single <- as.factor(mapa_cluster$grp_euc_single)
+
+mapa <- ggplot(mapa_cluster) +
+  geom_sf(aes(fill=grp_euc_single), color = "gray50", linewidth = 0.5) +
+  labs(
+    title = "Clustering, linkage single ",
+    fill = "Cluster"
+  ) +
+  scale_fill_brewer(palette = "Set3") +
+  theme_void() +
+  theme(
+    plot.title = element_text(size = 16, face = "bold"),
+    plot.subtitle = element_text(size = 12),
+    plot.caption = element_text(size = 10)
+  )
+  
+  
+print(mapa)
+```
+
+### Average
+
+```{r}
+#| code-fold: true
+#| warning: false
+#| fig-width: 10
+#| fig-height: 10
+
+euc_ave_hc <- hclust(dist.eucl, method = "average")
+fviz_dend(euc_ave_hc, k=4, cex=0.5, k_colors = "jco", rect=TRUE, rect_border= "jco", rect_fill = TRUE, labels_track_height=0.25)
+```
+
+Se proyecta en el subespacio generado por las dos primeras componentes principales:
+
+```{r}
+#| code-fold: true
+
+grp_euc_ave <- cutree(euc_ave_hc, k=4)
+grp_ave_df <- as.data.frame(grp_euc_ave)
+grp_ave_df <- grp_ave_df |> 
+  rownames_to_column(var = "ABR_ENT")
+fviz_cluster(list(data= alimentos_num, cluster= grp_euc_ave),
+             palette = "jco", ellipse.type = "convex", repel = TRUE, show.clust.cent = FALSE, ggtheme = theme_bw())
+```
+
+```{r}
+#| code-fold: true
+#| fig-width: 8
+#| fig-height: 6
+#| fig-align: "center"
+
+mapa_cluster <- left_join(alimentos_mapa, grp_ave_df , by = "ABR_ENT")
+mapa_cluster$grp_euc_ave <- as.factor(mapa_cluster$grp_euc_ave)
+
+mapa <- ggplot(mapa_cluster) +
+  geom_sf(aes(fill=grp_euc_ave), color = "gray50", linewidth = 0.5) +
+  labs(
+    title = "Clustering, linkage average",
+    fill = "Cluster"
+  ) +
+  scale_fill_brewer(palette = "Set3") +
+  theme_void() +
+  theme(
+    plot.title = element_text(size = 16, face = "bold"),
+    plot.subtitle = element_text(size = 12),
+    plot.caption = element_text(size = 10)
+  )
+  
+  
+print(mapa)
+```
+:::
